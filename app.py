@@ -1,5 +1,4 @@
 import os
-import json
 import numpy as np
 import streamlit as st
 from dotenv import load_dotenv
@@ -15,13 +14,6 @@ THRESHOLD = 0.68
 EMBED_MODEL = "gemini-embedding-001"
 GEN_MODEL = "gemini-3.5-flash-lite"
 
-
-def read_pdf(path):
-    reader = PdfReader(path)
-    text = ""
-    for page in reader.pages:
-        text += (page.extract_text() or "") + "\n"
-    return text
 
 
 def chunk_by_section(text):
