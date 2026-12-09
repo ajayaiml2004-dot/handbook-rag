@@ -10,6 +10,8 @@ from google.genai import types
 from gtts import gTTS
 from pypdf import PdfReader
 
+st.set_page_config(page_title="Handbook Assistant", page_icon="📘")
+
 load_dotenv()
 client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
 
@@ -20,6 +22,17 @@ EMBED_BATCH_SIZE = 100
 TOP_K = 2
 
 LANGUAGES = {"English": "en", "Tamil": "ta", "Hindi": "hi"}
+
+# Light styling only: a bit more breathing room and no footer
+st.markdown(
+    """
+    <style>
+    .block-container {padding-top: 2rem; max-width: 760px;}
+    footer {visibility: hidden;}
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -153,8 +166,10 @@ def clear_all():
 # ---------------------------------------------------------------------------
 # UI
 # ---------------------------------------------------------------------------
-st.title("Handbook Assistant")
+st.title("📘 Handbook Assistant")
+st.caption("Ask questions about your PDF by typing or speaking. Answers come only from the document.")
 
+st.sidebar.header("⚙️ Settings")
 threshold = st.sidebar.slider(
     "Similarity threshold", 0.0, 1.0, DEFAULT_THRESHOLD, 0.01,
     help="Below this score the app answers 'not covered'.",
@@ -173,6 +188,7 @@ if uploaded is None:
     st.stop()
 
 chunks, chunk_vectors = load_data(uploaded.getvalue())
+st.success(f"✅ Document ready ({len(chunks)} sections loaded)")
 
 # Normalise once so similarity is a fast matrix multiply
 chunk_matrix = np.array(chunk_vectors)
@@ -187,8 +203,14 @@ if "last_q" not in st.session_state:
 if "just_answered" not in st.session_state:
     st.session_state.just_answered = False
 
+st.divider()
+
 # Text input
-question = st.text_input("Ask a question about the handbook", key="q_input")
+question = st.text_input(
+    "Ask a question about the handbook",
+    key="q_input",
+    placeholder="e.g. What is the leave policy?",
+)
 if question and question != st.session_state.last_q:
     st.session_state.last_q = question
     ask(question, chunks, chunk_matrix, threshold, speak_on, lang_code)
@@ -207,16 +229,19 @@ if audio is not None:
         else:
             st.warning("Couldn't catch that. Please try again.")
 
-st.button("Clear history", on_click=clear_all)
+st.button("🗑️ Clear history", on_click=clear_all)
+
+if st.session_state.history:
+    st.subheader("Conversation")
 
 for n, (q, a, s, voice) in enumerate(reversed(st.session_state.history)):
-    st.markdown(f"**Q:** {q}")
-    st.write(a)
-    if voice:
-        # n == 0 is the newest answer; autoplay it only in the run that created it
-        st.audio(voice, format="audio/mp3",
-                 autoplay=(n == 0 and st.session_state.just_answered))
-    st.caption(f"Best score: {s:.3f}")
-    st.divider()
+    with st.container(border=True):
+        st.markdown(f"**💬 {q}**")
+        st.write(a)
+        if voice:
+            # n == 0 is the newest answer; autoplay it only in the run that created it
+            st.audio(voice, format="audio/mp3",
+                     autoplay=(n == 0 and st.session_state.just_answered))
+        st.caption(f"Best score: {s:.3f}")
 
 st.session_state.just_answered = False
