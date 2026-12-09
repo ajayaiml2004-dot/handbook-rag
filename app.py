@@ -7,6 +7,7 @@ import streamlit as st
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
+from gtts import gTTS
 from pypdf import PdfReader
 
 load_dotenv()
@@ -17,6 +18,8 @@ EMBED_MODEL = "gemini-embedding-001"
 GEN_MODEL = "gemini-3.5-flash-lite"
 EMBED_BATCH_SIZE = 100
 TOP_K = 2
+
+LANGUAGES = {"English": "en", "Tamil": "ta", "Hindi": "hi"}
 
 
 # ---------------------------------------------------------------------------
@@ -84,6 +87,19 @@ def transcribe(audio_bytes, mime="audio/wav"):
     return (response.text or "").strip()
 
 
+def speak(text, lang_code):
+    """Text -> speech (MP3 bytes) using gTTS. Returns None if it fails."""
+    clean = re.sub(r"[*_#`>]", "", text).strip()  # remove markdown symbols
+    if not clean:
+        return None
+    try:
+        buf = io.BytesIO()
+        gTTS(text=clean, lang=lang_code).write_to_fp(buf)
+        return buf.getvalue()
+    except Exception:
+        return None  # e.g. no internet; the text answer still shows
+
+
 # ---------------------------------------------------------------------------
 # PDF loading (cached so the same PDF is embedded only once)
 # ---------------------------------------------------------------------------
@@ -105,7 +121,7 @@ def load_data(file_bytes):
 # ---------------------------------------------------------------------------
 # Retrieval + answering
 # ---------------------------------------------------------------------------
-def ask(question, chunks, chunk_matrix, threshold):
+def ask(question, chunks, chunk_matrix, threshold, speak_on, lang_code):
     q_vec = np.array(embed([question], "RETRIEVAL_QUERY")[0])
     q_vec = q_vec / np.linalg.norm(q_vec)
 
@@ -119,7 +135,13 @@ def ask(question, chunks, chunk_matrix, threshold):
         context = "\n\n".join(chunks[i] for i in top_idx)
         answer = generate_answer(question, context)
 
-    st.session_state.history.append((question, answer, best_score))
+    audio_out = None
+    if speak_on:
+        with st.spinner("Preparing voice answer..."):
+            audio_out = speak(answer, lang_code)
+
+    st.session_state.history.append((question, answer, best_score, audio_out))
+    st.session_state.just_answered = True  # autoplay only this new answer
 
 
 def clear_all():
@@ -137,6 +159,12 @@ threshold = st.sidebar.slider(
     "Similarity threshold", 0.0, 1.0, DEFAULT_THRESHOLD, 0.01,
     help="Below this score the app answers 'not covered'.",
 )
+speak_on = st.sidebar.toggle("🔊 Speak answers aloud", value=True)
+lang_name = st.sidebar.selectbox(
+    "Answer voice language", list(LANGUAGES.keys()),
+    help="Pick the language the answer is written in.",
+)
+lang_code = LANGUAGES[lang_name]
 
 uploaded = st.file_uploader("Upload a PDF", type="pdf")
 
@@ -156,12 +184,14 @@ if "last_audio" not in st.session_state:
     st.session_state.last_audio = None
 if "last_q" not in st.session_state:
     st.session_state.last_q = None
+if "just_answered" not in st.session_state:
+    st.session_state.just_answered = False
 
 # Text input
 question = st.text_input("Ask a question about the handbook", key="q_input")
 if question and question != st.session_state.last_q:
     st.session_state.last_q = question
-    ask(question, chunks, chunk_matrix, threshold)
+    ask(question, chunks, chunk_matrix, threshold, speak_on, lang_code)
 
 # Voice input
 audio = st.audio_input("Or ask with your voice 🎤")
@@ -173,14 +203,20 @@ if audio is not None:
             spoken_text = transcribe(audio_bytes)
         if spoken_text:
             st.info(f"🗣️ You said: {spoken_text}")
-            ask(spoken_text, chunks, chunk_matrix, threshold)
+            ask(spoken_text, chunks, chunk_matrix, threshold, speak_on, lang_code)
         else:
             st.warning("Couldn't catch that. Please try again.")
 
 st.button("Clear history", on_click=clear_all)
 
-for q, a, s in reversed(st.session_state.history):
+for n, (q, a, s, voice) in enumerate(reversed(st.session_state.history)):
     st.markdown(f"**Q:** {q}")
     st.write(a)
+    if voice:
+        # n == 0 is the newest answer; autoplay it only in the run that created it
+        st.audio(voice, format="audio/mp3",
+                 autoplay=(n == 0 and st.session_state.just_answered))
     st.caption(f"Best score: {s:.3f}")
     st.divider()
+
+st.session_state.just_answered = False
