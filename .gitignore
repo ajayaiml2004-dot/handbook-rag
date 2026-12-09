@@ -2,5 +2,7 @@
 venv/
 stage*.py
 vectors.json
+__pycache__/
+.venv/
 
 .vscode/

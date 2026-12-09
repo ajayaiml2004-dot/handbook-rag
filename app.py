@@ -1,21 +1,27 @@
+import io
 import os
+import re
+
 import numpy as np
 import streamlit as st
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 from pypdf import PdfReader
-import re
 
 load_dotenv()
 client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
 
-THRESHOLD = 0.68
+DEFAULT_THRESHOLD = 0.68
 EMBED_MODEL = "gemini-embedding-001"
 GEN_MODEL = "gemini-3.5-flash-lite"
+EMBED_BATCH_SIZE = 100
+TOP_K = 2
 
 
-
+# ---------------------------------------------------------------------------
+# Chunking
+# ---------------------------------------------------------------------------
 def chunk_by_section(text):
     parts = re.split(r"\n(?=\d+\.\s)", text)
     return [p.strip() for p in parts if p.strip()]
@@ -32,19 +38,21 @@ def chunk_fixed(text, size=800, overlap=150):
     return chunks
 
 
+# ---------------------------------------------------------------------------
+# Gemini helpers
+# ---------------------------------------------------------------------------
 def embed(texts, task):
-    result = client.models.embed_content(
-        model=EMBED_MODEL,
-        contents=texts,
-        config=types.EmbedContentConfig(task_type=task),
-    )
-    return [e.values for e in result.embeddings]
-
-
-def cosine_similarity(a, b):
-    a = np.array(a)
-    b = np.array(b)
-    return np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b))
+    """Embed texts in batches so large PDFs don't hit the API batch limit."""
+    vectors = []
+    for i in range(0, len(texts), EMBED_BATCH_SIZE):
+        batch = texts[i:i + EMBED_BATCH_SIZE]
+        result = client.models.embed_content(
+            model=EMBED_MODEL,
+            contents=batch,
+            config=types.EmbedContentConfig(task_type=task),
+        )
+        vectors.extend(e.values for e in result.embeddings)
+    return vectors
 
 
 def generate_answer(question, context):
@@ -63,24 +71,73 @@ Question: {question}
     return response.text
 
 
-@st.cache_resource
+def transcribe(audio_bytes, mime="audio/wav"):
+    """Speech -> text using Gemini."""
+    response = client.models.generate_content(
+        model=GEN_MODEL,
+        contents=[
+            "Transcribe this audio exactly in the language spoken. "
+            "Return only the spoken text, nothing else.",
+            types.Part.from_bytes(data=audio_bytes, mime_type=mime),
+        ],
+    )
+    return (response.text or "").strip()
+
+
+# ---------------------------------------------------------------------------
+# PDF loading (cached so the same PDF is embedded only once)
+# ---------------------------------------------------------------------------
+@st.cache_data(show_spinner="Reading and embedding the PDF...")
 def load_data(file_bytes):
-    import io
     reader = PdfReader(io.BytesIO(file_bytes))
     text = ""
     for page in reader.pages:
         text += (page.extract_text() or "") + "\n"
+
     chunks = chunk_by_section(text)
-    if len(chunks)< 3:
+    if len(chunks) < 3:
         chunks = chunk_fixed(text)
+
     vectors = embed(chunks, "RETRIEVAL_DOCUMENT")
     return chunks, vectors
+
+
+# ---------------------------------------------------------------------------
+# Retrieval + answering
+# ---------------------------------------------------------------------------
+def ask(question, chunks, chunk_matrix, threshold):
+    q_vec = np.array(embed([question], "RETRIEVAL_QUERY")[0])
+    q_vec = q_vec / np.linalg.norm(q_vec)
+
+    sims = chunk_matrix @ q_vec  # cosine similarity (vectors are normalised)
+    top_idx = np.argsort(sims)[::-1][:TOP_K]
+    best_score = float(sims[top_idx[0]])
+
+    if best_score < threshold:
+        answer = "This is not covered in the document."
+    else:
+        context = "\n\n".join(chunks[i] for i in top_idx)
+        answer = generate_answer(question, context)
+
+    st.session_state.history.append((question, answer, best_score))
+
 
 def clear_all():
     st.session_state.history = []
     st.session_state.q_input = ""
+    st.session_state.last_q = None
 
+
+# ---------------------------------------------------------------------------
+# UI
+# ---------------------------------------------------------------------------
 st.title("Handbook Assistant")
+
+threshold = st.sidebar.slider(
+    "Similarity threshold", 0.0, 1.0, DEFAULT_THRESHOLD, 0.01,
+    help="Below this score the app answers 'not covered'.",
+)
+
 uploaded = st.file_uploader("Upload a PDF", type="pdf")
 
 if uploaded is None:
@@ -89,26 +146,36 @@ if uploaded is None:
 
 chunks, chunk_vectors = load_data(uploaded.getvalue())
 
+# Normalise once so similarity is a fast matrix multiply
+chunk_matrix = np.array(chunk_vectors)
+chunk_matrix = chunk_matrix / np.linalg.norm(chunk_matrix, axis=1, keepdims=True)
 
 if "history" not in st.session_state:
     st.session_state.history = []
+if "last_audio" not in st.session_state:
+    st.session_state.last_audio = None
+if "last_q" not in st.session_state:
+    st.session_state.last_q = None
 
-question = st.text_input("Ask a question about the handbook",key="q_input")
+# Text input
+question = st.text_input("Ask a question about the handbook", key="q_input")
+if question and question != st.session_state.last_q:
+    st.session_state.last_q = question
+    ask(question, chunks, chunk_matrix, threshold)
 
-
-if question:
-    q_vec = embed([question], "RETRIEVAL_QUERY")[0]
-    scores = [(cosine_similarity(q_vec, v), i) for i, v in enumerate(chunk_vectors)]
-    top = sorted(scores, reverse=True)[:2]
-    best_score = top[0][0]
-
-    if best_score < THRESHOLD:
-        answer = "This is not covered in the document."
-    else:
-        context = "\n\n".join(chunks[i] for _, i in top)
-        answer = generate_answer(question, context)
-
-    st.session_state.history.append((question, answer, best_score))
+# Voice input
+audio = st.audio_input("Or ask with your voice 🎤")
+if audio is not None:
+    audio_bytes = audio.getvalue()
+    if audio_bytes != st.session_state.last_audio:  # avoid re-processing on rerun
+        st.session_state.last_audio = audio_bytes
+        with st.spinner("Listening..."):
+            spoken_text = transcribe(audio_bytes)
+        if spoken_text:
+            st.info(f"🗣️ You said: {spoken_text}")
+            ask(spoken_text, chunks, chunk_matrix, threshold)
+        else:
+            st.warning("Couldn't catch that. Please try again.")
 
 st.button("Clear history", on_click=clear_all)
 
