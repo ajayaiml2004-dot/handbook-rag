@@ -166,8 +166,3 @@ Handbook-rag/
 - [ ] Evaluation of answer quality
 - [ ] Fine-tuning experiments
 
----
-
-## 📄 License
-
-Add a license of your choice (for example MIT) before sharing publicly.
