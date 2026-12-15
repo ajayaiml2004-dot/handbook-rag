@@ -6,3 +6,9 @@ __pycache__/
 .venv/
 
 .vscode/
+lc*.py
+*.pyc
+.env.*
+!.env.example
+.streamlit/secrets.toml
+*.pdf
