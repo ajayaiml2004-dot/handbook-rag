@@ -68,6 +68,26 @@ qa_prompt = ChatPromptTemplate.from_messages([
     ("human", "{input}"),
 ])
 
+# NEW: Decider. Is this just small talk, or a real question?
+router_prompt = ChatPromptTemplate.from_messages([
+    ("system",
+     "Decide what kind of message this is. Reply with ONE word only.\n"
+     "CHAT = greetings, thanks, goodbye, or small talk (hi, thanks, how are you).\n"
+     "ASK = anything else, including questions and follow-up questions."),
+    ("human", "{input}"),
+])
+
+# NEW: Used to reply to small talk
+chat_prompt = ChatPromptTemplate.from_messages([
+    ("system",
+     "You are a friendly Handbook Assistant. Reply to the message in one short "
+     "sentence, and mention that you can answer questions about the uploaded PDF."),
+    ("human", "{input}"),
+])
+
+router_chain = router_prompt | llm
+chat_chain = chat_prompt | llm
+
 st.markdown(
     "<style>.block-container {padding-top: 2rem; max-width: 760px;} "
     "footer {visibility: hidden;}</style>",
@@ -124,6 +144,15 @@ def speak(text, lang_code):
         return buf.getvalue()
     except Exception:
         return None
+
+
+def is_chitchat(question):
+    """NEW: ask Gemini 'CHAT or ASK?'. True means small talk (no PDF search needed)."""
+    try:
+        result = with_retry(lambda: router_chain.invoke({"input": question}), label="Router")
+        return "CHAT" in str(result.content).upper()
+    except Exception:
+        return False  # if the decider fails, search the PDF like before
 
 
 # ---------------------------------------------------------------------------
@@ -206,6 +235,20 @@ def get_memory():
 def ask(question, store, threshold, speak_on, lang_code):
     memory = get_memory()
     memory.messages = memory.messages[-2 * MEMORY_TURNS:]  # keep last 3 Q&A pairs
+
+    # NEW: small talk ("hi", "thanks") gets a friendly reply, with no PDF search
+    if is_chitchat(question):
+        try:
+            reply = with_retry(lambda: chat_chain.invoke({"input": question}), label="Gemini")
+        except Exception:
+            st.session_state.last_q = None
+            st.error("❌ Gemini API is not responding right now. Please try again in a minute.")
+            return
+        answer = str(reply.content)
+        audio_out = speak(answer, lang_code) if speak_on else None
+        st.session_state.history.append((question, answer, None, audio_out, []))
+        st.session_state.just_answered = True
+        return
 
     rag_chain = build_rag_chain(store, threshold)
     # (6) wraps the chain: loads history in, saves the new Q&A after each call
@@ -321,7 +364,8 @@ for n, (q, a, s, voice, pages) in enumerate(reversed(st.session_state.history)):
         if voice:
             st.audio(voice, format="audio/mp3",
                      autoplay=(n == 0 and st.session_state.just_answered))
-        caption = f"Best score: {s:.3f}"
+        # NEW: chat replies have no score, so show a different caption for them
+        caption = f"Best score: {s:.3f}" if s is not None else "💬 Chat reply (PDF not searched)"
         if pages:
             caption += " · 📄 Pages: " + ", ".join(str(p) for p in pages)
         st.caption(caption)
