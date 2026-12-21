@@ -146,11 +146,25 @@ def speak(text, lang_code):
         return None
 
 
+def get_text(message):
+    """NEW: return only the text from a Gemini reply (it may be a list of blocks)."""
+    content = message.content
+    if isinstance(content, str):
+        return content.strip()
+    parts = []
+    for block in content:
+        if isinstance(block, str):
+            parts.append(block)
+        elif isinstance(block, dict) and block.get("type") == "text":
+            parts.append(block.get("text", ""))
+    return "".join(parts).strip()
+
+
 def is_chitchat(question):
     """NEW: ask Gemini 'CHAT or ASK?'. True means small talk (no PDF search needed)."""
     try:
         result = with_retry(lambda: router_chain.invoke({"input": question}), label="Router")
-        return "CHAT" in str(result.content).upper()
+        return "CHAT" in get_text(result).upper()
     except Exception:
         return False  # if the decider fails, search the PDF like before
 
@@ -244,7 +258,7 @@ def ask(question, store, threshold, speak_on, lang_code):
             st.session_state.last_q = None
             st.error("❌ Gemini API is not responding right now. Please try again in a minute.")
             return
-        answer = str(reply.content)
+        answer = get_text(reply)
         audio_out = speak(answer, lang_code) if speak_on else None
         st.session_state.history.append((question, answer, None, audio_out, []))
         st.session_state.just_answered = True
