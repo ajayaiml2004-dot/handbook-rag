@@ -12,3 +12,6 @@ lc*.py
 !.env.example
 .streamlit/secrets.toml
 *.pdf
+
+node_modules/
+dist/
