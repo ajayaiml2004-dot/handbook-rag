@@ -69,7 +69,7 @@ export default function App() {
   const fail = (text) => setMsgs((m) => [...m, { role: "err", text }]);
 
   async function upload(file) {
-    if (!file) return;
+    if (!file || busy) return;
     setNote("Reading the PDF. This takes a moment.");
     try {
       const fd = new FormData();
@@ -87,7 +87,7 @@ export default function App() {
       const res = await call("/speak", { method: "POST", headers: JSON_H, body: JSON.stringify({ text, lang: cfg.lang }) });
       audio.current?.pause();
       audio.current = new Audio(URL.createObjectURL(await res.blob()));
-      audio.current.play();
+      await audio.current.play();
     } catch (e) { fail(e.message); }
   }
 
@@ -97,17 +97,44 @@ export default function App() {
     setMsgs((m) => [...m, { role: "user", text }]);
     setInput("");
     setBusy(true);
+    const id = crypto.randomUUID();
+    const patch = (p) => setMsgs((m) => m.map((x) => (x.id === id ? { ...x, ...p } : x)));
+    let answer = "";
     try {
-      const res = await call("/chat", {
+      const res = await call("/chat/stream", {
         method: "POST", headers: JSON_H,
         body: JSON.stringify({ question: text, session_id: sid.current, doc_id: doc.id, threshold: cfg.threshold }),
       });
-      const d = await res.json();
-      setMsgs((m) => [...m, { role: "ai", text: d.answer, pages: d.pages, score: d.best_score }]);
-      if (cfg.voice) speak(d.answer);
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "", finished = false;
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop(); // keep the unfinished line
+        for (const line of lines) {
+          if (!line) continue;
+          const d = JSON.parse(line);
+          if (d.error) throw { message: d.error };
+          if (d.token) {
+            if (!answer) setMsgs((m) => [...m, { id, role: "ai", text: "", streaming: true }]);
+            answer += d.token;
+            patch({ text: answer });
+          }
+          if (d.done) {
+            finished = true;
+            patch({ pages: d.pages, score: d.best_score, streaming: false });
+          }
+        }
+      }
+      if (!finished) throw { message: "The answer was cut off. Try again." };
+      if (cfg.voice) speak(answer);
     } catch (e) {
+      patch({ streaming: false });
       if (e.status === 404) setDoc(null);
-      fail(e.status === 404 ? "The server no longer has this PDF. Uploads are cleared when it restarts. Add the PDF again to continue." : e.message);
+      fail(e.status === 404 ? "The server no longer has this PDF. Uploads are cleared when it restarts. Add the PDF again to continue." : e.message || "Connection lost. Try again.");
     }
     setBusy(false);
   }
@@ -141,7 +168,7 @@ export default function App() {
     try { await call(`/sessions/${sid.current}`, { method: "DELETE" }); } catch {}
   }
 
-  const status = note || (busy ? "Searching the handbook" : "");
+  const status = note || (busy && msgs.at(-1)?.role !== "ai" ? "Searching the handbook" : "");
   const locked = !doc || busy || !!note;
 
   return (
@@ -150,8 +177,8 @@ export default function App() {
         <strong className="mark">Handbook</strong>
         {doc && <span className="doc" title={doc.name}>{doc.name}, {doc.pages} {doc.pages === 1 ? "page" : "pages"}</span>}
         <nav>
-          {doc && <button className="quiet" onClick={() => pick.current.click()}>Replace PDF</button>}
-          {msgs.length > 0 && <button className="quiet" onClick={clear}>Clear chat</button>}
+          {doc && <button className="quiet" disabled={busy} onClick={() => pick.current.click()}>Replace PDF</button>}
+          {msgs.length > 0 && <button className="quiet" disabled={busy} onClick={clear}>Clear chat</button>}
           <button className="quiet" aria-expanded={panel} onClick={() => setPanel(!panel)}>Settings</button>
         </nav>
       </header>
@@ -204,7 +231,7 @@ export default function App() {
                   Handbook, {m.pages.length > 1 ? "pages" : "page"} {m.pages.join(", ")}
                 </p>
               )}
-              <button className="quiet" onClick={() => speak(m.text)}>Listen</button>
+              {!m.streaming && <button className="quiet" onClick={() => speak(m.text)}>Listen</button>}
             </>)}
           </div>
         ))}

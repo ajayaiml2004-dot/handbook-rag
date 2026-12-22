@@ -8,6 +8,7 @@ Test: open http://127.0.0.1:8000/docs
 """
 import hashlib
 import io
+import json
 import logging
 import os
 import re
@@ -18,7 +19,7 @@ from typing import Literal
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
+from fastapi.responses import Response, StreamingResponse
 from google import genai
 from google.genai import types
 from gtts import gTTS
@@ -52,6 +53,7 @@ TOP_K = 2
 MEMORY_TURNS = 3
 MAX_UPLOAD_MB = 20
 NOT_COVERED = "This is not covered in the document."
+BUSY_MESSAGE = "Gemini is not responding right now. Try again in a minute."
 
 # Which websites may call this API (the React dev server runs on port 5173)
 ALLOWED_ORIGINS = os.getenv(
@@ -144,18 +146,42 @@ def with_retry(fn, tries=5, wait=3, label="Gemini API"):
             time.sleep(delay)
 
 
-def get_text(message):
-    """Return only the text from a Gemini reply (it may be a list of blocks)."""
+def stream_with_retry(make_stream, tries=5, wait=3, label="Gemini"):
+    """Like with_retry, but for streaming.
+    Retries only if nothing was sent yet, so text is never repeated."""
+    for attempt in range(1, tries + 1):
+        sent = False
+        try:
+            for piece in make_stream():
+                if piece:
+                    sent = True
+                    yield piece
+            return
+        except Exception as e:
+            if sent or attempt == tries or not is_transient(e):
+                raise
+            delay = min(wait * 2 ** (attempt - 1), 30)
+            logger.warning("%s busy (try %s/%s). Retrying in %ss", label, attempt, tries, delay)
+            time.sleep(delay)
+
+
+def raw_text(message):
+    """Text of a Gemini reply or chunk, keeping spaces (chunks need them)."""
     content = message.content
     if isinstance(content, str):
-        return content.strip()
+        return content
     parts = []
     for block in content:
         if isinstance(block, str):
             parts.append(block)
         elif isinstance(block, dict) and block.get("type") == "text":
             parts.append(block.get("text", ""))
-    return "".join(parts).strip()
+    return "".join(parts)
+
+
+def get_text(message):
+    """Return only the text from a full Gemini reply."""
+    return raw_text(message).strip()
 
 
 def is_chitchat(question):
@@ -234,10 +260,14 @@ def make_retriever(store, threshold, tracker):
     return RunnableLambda(_retrieve)
 
 
-def build_rag_chain(store, threshold, tracker):
-    retriever = create_history_aware_retriever(
+def build_history_retriever(store, threshold, tracker):
+    return create_history_aware_retriever(
         llm, make_retriever(store, threshold, tracker), contextualize_prompt
     )
+
+
+def build_rag_chain(store, threshold, tracker):
+    retriever = build_history_retriever(store, threshold, tracker)
     stuff_chain = create_stuff_documents_chain(llm, qa_prompt)
     gated_answer = RunnableLambda(
         lambda x: NOT_COVERED if not x["context"] else stuff_chain.invoke(x)
@@ -287,6 +317,16 @@ class SpeakRequest(BaseModel):
     lang: Literal["en", "ta", "hi"] = "en"
 
 
+def prepare_chat(req: ChatRequest):
+    """Shared start for /chat and /chat/stream."""
+    doc = STORES.get(req.doc_id)
+    if doc is None:
+        raise HTTPException(404, "Unknown doc_id. Upload the PDF first.")
+    memory = get_memory(req.session_id)
+    memory.messages = memory.messages[-2 * MEMORY_TURNS:]  # keep last 3 Q&A pairs
+    return doc, req.question.strip(), memory
+
+
 @app.get("/health")
 def health():
     return {"status": "ok"}
@@ -322,13 +362,7 @@ def upload(file: UploadFile = File(...)):
 
 @app.post("/chat", response_model=ChatResponse)
 def chat(req: ChatRequest):
-    doc = STORES.get(req.doc_id)
-    if doc is None:
-        raise HTTPException(404, "Unknown doc_id. Upload the PDF first.")
-
-    question = req.question.strip()
-    memory = get_memory(req.session_id)
-    memory.messages = memory.messages[-2 * MEMORY_TURNS:]  # keep last 3 Q&A pairs
+    doc, question, memory = prepare_chat(req)
 
     # Small talk: friendly reply, no PDF search
     if is_chitchat(question):
@@ -336,7 +370,7 @@ def chat(req: ChatRequest):
             reply = with_retry(lambda: chat_chain.invoke({"input": question}), label="Gemini")
         except Exception:
             logger.exception("Chit-chat reply failed")
-            raise HTTPException(503, "Gemini is not responding right now. Try again in a minute.")
+            raise HTTPException(503, BUSY_MESSAGE)
         return ChatResponse(answer=get_text(reply), pages=[], best_score=None, chit_chat=True)
 
     tracker = {"best": 0.0}
@@ -356,7 +390,7 @@ def chat(req: ChatRequest):
         ), label="Gemini")
     except Exception:
         logger.exception("RAG chain failed")
-        raise HTTPException(503, "Gemini is not responding right now. Try again in a minute.")
+        raise HTTPException(503, BUSY_MESSAGE)
 
     pages = sorted({d.metadata["page"] for d in result["context"]})
     return ChatResponse(
@@ -364,6 +398,61 @@ def chat(req: ChatRequest):
         pages=pages,
         best_score=tracker["best"],
         chit_chat=False,
+    )
+
+
+@app.post("/chat/stream")
+def chat_stream(req: ChatRequest):
+    """Same logic as /chat, but sends the answer piece by piece.
+    Each line is one JSON object: {"token"}, {"done"} or {"error"}."""
+    doc, question, memory = prepare_chat(req)  # 404 is raised before streaming
+
+    def line(data):
+        return json.dumps(data) + "\n"
+
+    def generate():
+        try:
+            if is_chitchat(question):
+                for piece in stream_with_retry(
+                    lambda: (raw_text(c) for c in chat_chain.stream({"input": question}))
+                ):
+                    yield line({"token": piece})
+                yield line({"done": True, "pages": [], "best_score": None, "chit_chat": True})
+                return
+
+            tracker = {"best": 0.0}
+            retriever = build_history_retriever(doc["store"], req.threshold, tracker)
+            history = list(memory.messages)
+            context = with_retry(lambda: retriever.invoke(
+                {"input": question, "chat_history": history}
+            ), label="Retrieval")
+
+            answer = ""
+            if not context:
+                answer = NOT_COVERED
+                yield line({"token": answer})
+            else:
+                stuff_chain = create_stuff_documents_chain(llm, qa_prompt)
+                inputs = {"input": question, "chat_history": history, "context": context}
+                for piece in stream_with_retry(lambda: stuff_chain.stream(inputs)):
+                    answer += piece
+                    yield line({"token": piece})
+
+            # save to memory only after the full answer arrived
+            memory.add_user_message(question)
+            memory.add_ai_message(answer)
+
+            pages = sorted({d.metadata["page"] for d in context})
+            yield line({"done": True, "pages": pages,
+                        "best_score": tracker["best"], "chit_chat": False})
+        except Exception:
+            logger.exception("Streaming chat failed")
+            yield line({"error": BUSY_MESSAGE})
+
+    return StreamingResponse(
+        generate(),
+        media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
 
 
