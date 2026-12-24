@@ -4,6 +4,18 @@
 
 Upload a handbook, policy or manual, ask by typing or speaking, and get a short answer with page references. Run it with a **local model** or with **Google Gemini**.
 
+## 📸 Demo
+
+**1. Upload a PDF**
+
+<img width="1118" height="802" alt="Upload" src="https://github.com/user-attachments/assets/9b5aee09-12ee-41d8-a534-f1ac7a0a55df" />
+
+**2. Ask a question**
+
+<img width="1165" height="799" alt="answer" src="https://github.com/user-attachments/assets/ce1ef3a6-eb18-4fcd-97b1-b90ea4305b6d" />
+
+
+
 ## ✨ Features
 
 - **Answers from your document** using Retrieval-Augmented Generation (RAG), with page references
