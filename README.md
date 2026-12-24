@@ -1,155 +1,96 @@
 # 📘 Handbook Assistant
 
-**Chat with any PDF by typing or speaking.** Upload a handbook, policy document or manual, and ask questions in plain language. The assistant answers **only from your document**, shows the **source page numbers**, and says *"not covered"* when the answer isn't there.
+**Stop scrolling through PDFs. Just ask.**
 
-![Python](https://img.shields.io/badge/Python-3.10+-3776AB?logo=python&logoColor=white)
-![Streamlit](https://img.shields.io/badge/UI-Streamlit-FF4B4B?logo=streamlit&logoColor=white)
-![LangChain](https://img.shields.io/badge/Built%20with-LangChain-1C3C3C)
-![Gemini](https://img.shields.io/badge/LLM-Google%20Gemini-4285F4?logo=google&logoColor=white)
-
----
+Upload a handbook, policy or manual, ask by typing or speaking, and get a short answer with page references. Run it with a **local model** or with **Google Gemini**.
 
 ## ✨ Features
 
-- **Grounded answers (RAG):** answers come from retrieved chunks of your PDF, not from the model's general knowledge.
-- **Source citations:** every answer shows the page numbers it was based on.
-- **Follow-up questions:** ask *"What is the leave policy?"* then *"Can I carry it forward?"*. The app rewrites the follow-up into a full question before searching.
-- **"Not covered" guardrail:** a similarity threshold stops the app from answering questions the document doesn't cover, and skips the LLM call entirely in that case.
-- **Voice in and out:** ask with your microphone (Gemini speech-to-text) and hear the answer read aloud (gTTS) in English, Tamil or Hindi.
-- **Chat memory:** remembers the last 3 question-and-answer pairs.
-- **Resilient API calls:** retries with exponential backoff on temporary Gemini errors (500, 503, 429) and shows a friendly message if the service stays down.
-- **Tunable at runtime:** adjust the similarity threshold from the sidebar and see the best match score under every answer.
-
----
+- **Answers from your document** using Retrieval-Augmented Generation (RAG), with page references
+- **Local or cloud:** Ollama or Gemini behind the same React interface
+- **Follow-up questions** that understand what "it" refers to
+- **Live streaming** replies
+- **Voice** input and spoken answers (English, Tamil, Hindi)
+- **General questions** in the local version: start your message with `/g`
 
 ## 🧠 How it works
 
 ```mermaid
-flowchart TD
-    A[Upload PDF] --> B[PyPDFLoader<br/>one Document per page]
-    B --> C[RecursiveCharacterTextSplitter<br/>800 chars, 150 overlap]
-    C --> D[Gemini embeddings]
-    D --> E[(InMemoryVectorStore)]
-
-    Q[Question: text or voice] --> H{Follow-up?}
-    H -- yes --> R[History-aware retriever<br/>rewrites to a standalone question]
-    H -- no --> S
-    R --> S[Retriever: top 2 chunks<br/>+ score threshold]
-    E --> S
-    S --> G{Any chunk above<br/>threshold?}
-    G -- no --> N["'Not covered in the document'"]
-    G -- yes --> L[Stuff documents chain<br/>Gemini answers from context only]
-    L --> O[Answer + page numbers + voice]
-    N --> O
+flowchart LR
+    A[PDF] --> B[Chunks] --> C[Embeddings] --> D[(Vector store)]
+    Q[Question] --> E[Retrieve relevant chunks]
+    D --> E --> F[LLM] --> G[Answer + pages]
 ```
 
-**Indexing (once per PDF):** the PDF is loaded page by page, split into overlapping chunks so meaning isn't lost at boundaries, embedded into vectors, and stored in memory. The index is cached with `st.cache_resource`, so it isn't rebuilt on every interaction.
+## ⚖️ Two backends
 
-**Answering (every question):** the question is embedded and compared with every chunk by similarity. If no chunk passes the threshold, the app answers *"not covered"* without calling the LLM. Otherwise the best chunks are placed into a strict prompt ("answer using ONLY the context") and Gemini writes a short answer.
-
----
-
-## 🧩 LangChain concepts used
-
-| Concept | Where it is used |
-|---|---|
-| Document Loader (`PyPDFLoader`) | Reads the PDF into per-page `Document` objects with metadata |
-| Text Splitter (`RecursiveCharacterTextSplitter`) | Chunking with overlap |
-| Embeddings (`GoogleGenerativeAIEmbeddings`) | Turns text into vectors |
-| Vector Store (`InMemoryVectorStore`) | Similarity search with scores |
-| Retriever (custom, via `RunnableLambda`) | Top-k search with a score threshold |
-| `create_history_aware_retriever` | Rewrites follow-up questions using chat history |
-| `create_stuff_documents_chain` | Puts retrieved chunks into the prompt and calls the LLM |
-| `create_retrieval_chain` | Joins retrieval and answering into one pipeline |
-| `ChatPromptTemplate`, `MessagesPlaceholder` | Prompt design with a slot for chat history |
-| `RunnableWithMessageHistory` | Automatic chat memory |
-| LCEL and Runnables | Composing steps (`RunnableLambda`, `StrOutputParser`) |
-
----
+| | `main.py` (local) | `main_gemini.py` (cloud) |
+|---|---|---|
+| Answer model | `qwen3.5:2b` | Gemini |
+| Embeddings | `nomic-embed-text` | Gemini |
+| Retrieval | Small PDFs sent in full, top matches for large ones | Top matches with a similarity threshold |
+| Voice input | Gemini | Gemini |
 
 ## 🛠️ Tech stack
 
+![Python](https://img.shields.io/badge/Python-3776AB?style=for-the-badge&logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-009688?style=for-the-badge&logo=fastapi&logoColor=white)
+![React](https://img.shields.io/badge/React-20232A?style=for-the-badge&logo=react&logoColor=61DAFB)
+![LangChain](https://img.shields.io/badge/LangChain-1C3C3C?style=for-the-badge&logo=langchain&logoColor=white)
+![Ollama](https://img.shields.io/badge/Ollama-000000?style=for-the-badge&logo=ollama&logoColor=white)
+![Google Gemini](https://img.shields.io/badge/Google%20Gemini-8E75B2?style=for-the-badge&logo=googlegemini&logoColor=white)
+
 | Layer | Tools |
 |---|---|
-| UI | Streamlit |
-| Orchestration | LangChain (`langchain-core`, `langchain-classic`, `langchain-community`) |
-| LLM and embeddings | Google Gemini (`gemini-3.5-flash-lite`, `gemini-embedding-001`) |
-| Speech-to-text | Gemini via the `google-genai` SDK |
-| Text-to-speech | gTTS |
-| PDF parsing | pypdf |
+| Frontend | React |
+| Backend | Python, FastAPI, Uvicorn, Pydantic |
+| RAG framework | LangChain |
+| Local models | Ollama, `qwen3.5:2b`, `nomic-embed-text` |
+| Cloud models | Google Gemini (`gemini-3.5-flash-lite`, `gemini-embedding-001`) |
+| PDF processing | PyPDFLoader (pypdf), RecursiveCharacterTextSplitter |
+| Vector store | LangChain InMemoryVectorStore |
+| Voice | Gemini speech-to-text, gTTS |
+| Version control | Git, GitHub |
 
----
+## 🧩 Concepts used
 
-## 🚀 Getting started
-
-### 1. Clone and set up
-
-```bash
-git clone <your-repo-url>
-cd Handbook-rag
-
-python -m venv venv
-# Windows
-venv\Scripts\activate
-# macOS / Linux
-source venv/bin/activate
-
-pip install -r requirements.txt
-```
-
-### 2. Add your API key
-
-Get a Gemini API key from [Google AI Studio](https://aistudio.google.com/) and create a `.env` file in the project folder:
-
-```
-GEMINI_API_KEY=your_key_here
-```
-
-> `.env` is listed in `.gitignore`. Never commit your key.
-
-### 3. Run
-
-```bash
-streamlit run app_langchain.py
-```
-
-Then open the local URL Streamlit prints, upload a PDF, and start asking.
-
----
-
-## ⚙️ Configuration
-
-Edit these constants at the top of `app_langchain.py`:
-
-| Setting | Default | What it does |
-|---|---|---|
-| `DEFAULT_THRESHOLD` | `0.6` | Minimum similarity score. Below it, the app says "not covered". Also adjustable in the sidebar. |
-| `TOP_K` | `2` | Number of chunks retrieved per question |
-| `MEMORY_TURNS` | `3` | How many past Q&A pairs the app remembers |
-| `EMBED_MODEL` | `models/gemini-embedding-001` | Embedding model |
-| `GEN_MODEL` | `gemini-3.5-flash-lite` | Answer and transcription model |
-
-**Tuning tip:** ask a question you know is in the PDF and one that isn't, and compare the *Best score* shown under each answer. Set the threshold between the two.
-
----
+| Concept | What it does here |
+|---|---|
+| Retrieval-Augmented Generation (RAG) | Answers using text retrieved from your PDF |
+| Chunking with overlap | Splits the PDF into small pieces without losing context at the edges |
+| Embeddings | Turns text into vectors that capture meaning |
+| Semantic search | Finds the chunks closest in meaning to the question |
+| Vector store | Holds the chunk vectors for searching |
+| History-aware retrieval | Rewrites follow-ups into standalone questions |
+| Conversation memory | Keeps the recent questions and answers |
+| Prompt engineering | Keeps PDF answers tied to the retrieved text |
+| Local LLM inference | Runs the answer and embedding models with Ollama |
+| Streaming | Shows the reply as it is generated |
+| Speech-to-text and text-to-speech | Lets you speak questions and hear answers |
 
 ## 📁 Project structure
 
 ```
 Handbook-rag/
-├── app_langchain.py     # the full app
-├── requirements.txt     # dependencies
-├── .gitignore           # keeps secrets and local files out of git
-├── .env                 # your API key (not committed)
+├── backend/
+│   ├── main.py             # FastAPI app with local models (Ollama)
+│   ├── main_gemini.py      # FastAPI app with Google Gemini
+│   └── requirements.txt    # Python dependencies
+├── frontend/               # React user interface
+├── demo/                   # earlier Streamlit versions
+├── lc*.py, stage*.py       # learning experiments
+├── .gitignore
 └── README.md
 ```
 
----
+## ⚠️ Limitations
 
-## ⚠️ Known limitations
+- Scanned PDFs are not supported.
+- The small local model can miss exceptions and conditions, so check important answers against the page shown.
+- The local version is not fully offline: voice features use Google services.
 
-- **Scanned PDFs** (images of text) won't work without OCR, since there is no text to extract.
-- **In-memory index:** the vector store is lost when the app restarts. A persistent store like Chroma or FAISS would fix that.
-- **Complex-script PDFs:** some PDFs (for example certain Tamil documents) store text in an order that extracts garbled. This comes from how the PDF was created, not from the app.
-- **The voice language selector** only controls the text-to-speech voice. The language of the written answer follows the question.
-- **Depends on the Gemini API:** if Google's service is down, answers fail after the retries are used up.
+## 🔭 Next steps
+
+- OCR for scanned documents
+- Better embeddings for non-English PDFs
+- A test set to measure answer accuracy
