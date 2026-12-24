@@ -78,7 +78,6 @@ Handbook-rag/
 │   └── requirements.txt    # Python dependencies
 ├── frontend/               # React user interface
 ├── demo/                   # earlier Streamlit versions
-├── lc*.py, stage*.py       # learning experiments
 ├── .gitignore
 └── README.md
 ```
