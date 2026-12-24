@@ -3,6 +3,9 @@
 Same RAG logic as the Streamlit app, but with no Streamlit inside.
 React (or any other UI) talks to it over HTTP.
 
+Answers and embeddings run locally with Ollama.
+Only speech-to-text still uses Gemini.
+
 Run:  uvicorn main:app --reload
 Test: open http://127.0.0.1:8000/docs
 """
@@ -31,7 +34,7 @@ from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from langchain_core.runnables import RunnableLambda
 from langchain_core.runnables.history import RunnableWithMessageHistory
 from langchain_core.vectorstores import InMemoryVectorStore
-from langchain_google_genai import ChatGoogleGenerativeAI, GoogleGenerativeAIEmbeddings
+from langchain_ollama import ChatOllama, OllamaEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from pydantic import BaseModel, Field
 
@@ -42,26 +45,48 @@ logger = logging.getLogger("handbook")
 # Settings
 # ---------------------------------------------------------------------------
 load_dotenv()
-API_KEY = os.getenv("GEMINI_API_KEY")
+API_KEY = os.getenv("GEMINI_API_KEY")  # only needed for speech-to-text
 if not API_KEY:
     raise RuntimeError("GEMINI_API_KEY is missing. Put it in backend/.env")
 
-DEFAULT_THRESHOLD = 0.6
-EMBED_MODEL = "models/gemini-embedding-001"
-GEN_MODEL = "gemini-3.5-flash-lite"
-TOP_K = 2
+DEFAULT_THRESHOLD = 0.68
+MIN_SCORE = 0.0  # testing: used instead of the threshold sent by the UI
+EMBED_MODEL = "nomic-embed-text"       # local
+LOCAL_MODEL = "qwen3.5:2b"             # local (try "qwen3.5:4b" later)
+STT_MODEL = "gemini-3.5-flash-lite"    # Gemini, for voice input only
+TOP_K = 6                # for large PDFs
+SMALL_DOC_CHUNKS = 14    # up to this many chunks, send everything
 MEMORY_TURNS = 3
 MAX_UPLOAD_MB = 20
 NOT_COVERED = "This is not covered in the document."
-BUSY_MESSAGE = "Gemini is not responding right now. Try again in a minute."
+BUSY_MESSAGE = "The local model is not responding. Check that Ollama is running."
+
 
 # Which websites may call this API (the React dev server runs on port 5173)
 ALLOWED_ORIGINS = os.getenv(
     "ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
 ).split(",")
 
-embeddings = GoogleGenerativeAIEmbeddings(model=EMBED_MODEL, google_api_key=API_KEY)
-llm = ChatGoogleGenerativeAI(model=GEN_MODEL, google_api_key=API_KEY)
+
+
+class NomicEmbeddings(OllamaEmbeddings):
+    """nomic-embed-text works better when documents and queries are labelled."""
+
+    def embed_documents(self, texts):
+        return super().embed_documents([f"search_document: {t}" for t in texts])
+
+    def embed_query(self, text):
+        return super().embed_documents([f"search_query: {text}"])[0]
+
+
+embeddings = NomicEmbeddings(model=EMBED_MODEL)
+llm = ChatOllama(
+    model=LOCAL_MODEL,
+    reasoning=False,     # no long "thinking"
+    temperature=0.2,
+    num_ctx=4096,        # keeps memory use low
+    keep_alive="30m",    # keep the model loaded between questions
+)
 client = genai.Client(api_key=API_KEY)  # raw SDK, only for speech-to-text
 
 # ---------------------------------------------------------------------------
@@ -80,13 +105,10 @@ contextualize_prompt = ChatPromptTemplate.from_messages([
 
 qa_prompt = ChatPromptTemplate.from_messages([
     ("system",
-     "Answer the question using ONLY the context below.\n"
-     "Give a direct, short answer.\n"
-     'Do NOT say "not covered" if the context contains the answer.\n'
-     "Only if the context has no answer, say what related information it contains "
-     "and state that this exact case is not covered.\n\n"
-     'Do not mention "the context" or "the document" in your answer; just answer.\n'
-     "Context:\n{context}"),
+     "You answer questions from the pdf given. Read all of it carefully, "
+     "then give a short, direct answer. The wording may differ from the question. "
+     "If the answer is truly missing, say: This is not covered in the document.\n\n"
+     "Text:\n{context}"),
     ("human", "{input}"),
 ])
 
@@ -105,8 +127,18 @@ chat_prompt = ChatPromptTemplate.from_messages([
     ("human", "{input}"),
 ])
 
+general_prompt = ChatPromptTemplate.from_messages([
+    ("system",
+     "You are a helpful assistant. Answer briefly. "
+     "If a name could refer to several people, ask which one is meant. "
+     "If you do not clearly know the answer, say: I don't know. "
+     "Never guess facts about people."),
+    ("human", "{input}"),
+])
+
 router_chain = router_prompt | llm
 chat_chain = chat_prompt | llm
+general_chain = general_prompt | llm
 
 # ---------------------------------------------------------------------------
 # Memory on the server (Streamlit's session_state is gone, so we keep our own)
@@ -133,7 +165,7 @@ def is_transient(err):
     return any(h in str(err).upper() for h in TRANSIENT_HINTS)
 
 
-def with_retry(fn, tries=5, wait=3, label="Gemini API"):
+def with_retry(fn, tries=5, wait=3, label="Model"):
     """Run fn(). On a temporary error, wait and try again (3s, 6s, 12s, 24s)."""
     for attempt in range(1, tries + 1):
         try:
@@ -146,7 +178,7 @@ def with_retry(fn, tries=5, wait=3, label="Gemini API"):
             time.sleep(delay)
 
 
-def stream_with_retry(make_stream, tries=5, wait=3, label="Gemini"):
+def stream_with_retry(make_stream, tries=5, wait=3, label="Model"):
     """Like with_retry, but for streaming.
     Retries only if nothing was sent yet, so text is never repeated."""
     for attempt in range(1, tries + 1):
@@ -166,7 +198,7 @@ def stream_with_retry(make_stream, tries=5, wait=3, label="Gemini"):
 
 
 def raw_text(message):
-    """Text of a Gemini reply or chunk, keeping spaces (chunks need them)."""
+    """Text of a model reply or chunk, keeping spaces (chunks need them)."""
     content = message.content
     if isinstance(content, str):
         return content
@@ -180,22 +212,19 @@ def raw_text(message):
 
 
 def get_text(message):
-    """Return only the text from a full Gemini reply."""
+    """Return only the text from a full model reply."""
     return raw_text(message).strip()
 
-
 def is_chitchat(question):
-    """Ask Gemini 'CHAT or ASK?'. True means small talk (no PDF search needed)."""
-    try:
-        result = with_retry(lambda: router_chain.invoke({"input": question}), label="Router")
-        return "CHAT" in get_text(result).upper()
-    except Exception:
-        return False  # if the decider fails, search the PDF
+    """Simple word check, so no extra model call is needed."""
+    text = question.lower().strip(" .!?")
+    return text in {"hi", "hello", "hey", "thanks", "thank you", "bye",
+                    "good morning", "good evening", "how are you"}
 
 
 def transcribe(audio_bytes, mime="audio/wav"):
     response = with_retry(lambda: client.models.generate_content(
-        model=GEN_MODEL,
+        model=STT_MODEL,
         contents=[
             "Transcribe this audio exactly in the language spoken. "
             "Return only the spoken text, nothing else.",
@@ -233,7 +262,8 @@ def build_vectorstore(file_bytes):
     for p in pages:  # loader pages start at 0, humans count from 1
         p.metadata["page"] = int(p.metadata.get("page", 0)) + 1
 
-    splitter = RecursiveCharacterTextSplitter(chunk_size=800, chunk_overlap=150)
+    splitter = RecursiveCharacterTextSplitter(chunk_size=800, chunk_overlap=150,
+                                          add_start_index=True)
     docs = [d for d in splitter.split_documents(pages) if d.page_content.strip()]
     if not docs:
         raise ValueError("No readable text found in this PDF (is it a scanned image?)")
@@ -243,18 +273,17 @@ def build_vectorstore(file_bytes):
 
 
 def make_retriever(store, threshold, tracker):
-    """query text in -> list of Documents out.
-    `tracker` is a small dict where we note the best score for THIS request."""
     def _retrieve(query: str):
         if not query or not query.strip():
             return []
-        results = store.similarity_search_with_score(query, k=TOP_K)
+        total = len(store.store)  # number of chunks in this PDF
+        k = total if total <= SMALL_DOC_CHUNKS else TOP_K
+        results = store.similarity_search_with_score(query, k=k)
         tracker["best"] = float(results[0][1]) if results else 0.0
-        kept = []
-        for doc, score in results:
-            if score >= threshold:
-                doc.metadata["score"] = float(score)
-                kept.append(doc)
+        logger.info("Using %s of %s chunks, best score %.3f",
+                    len(results), total, tracker["best"])
+        kept = [doc for doc, score in results]
+        kept.sort(key=lambda d: (d.metadata["page"], d.metadata["start_index"]))
         return kept
 
     return RunnableLambda(_retrieve)
@@ -333,7 +362,7 @@ def health():
 
 
 # NOTE: these are plain `def`, not `async def`. They wait on slow things
-# (Gemini, time.sleep), and FastAPI runs plain `def` functions in worker
+# (the model, time.sleep), and FastAPI runs plain `def` functions in worker
 # threads, so one slow request does not block everyone else.
 @app.post("/upload", response_model=UploadResponse)
 def upload(file: UploadFile = File(...)):
@@ -353,7 +382,7 @@ def upload(file: UploadFile = File(...)):
             raise HTTPException(422, str(e))
         except Exception:
             logger.exception("PDF processing failed")
-            raise HTTPException(503, "Could not process this PDF right now. Try again.")
+            raise HTTPException(503, "Could not process this PDF. Check that Ollama is running.")
         STORES[doc_id] = {"store": store, "chunks": n_chunks, "pages": n_pages}
 
     doc = STORES[doc_id]
@@ -367,7 +396,7 @@ def chat(req: ChatRequest):
     # Small talk: friendly reply, no PDF search
     if is_chitchat(question):
         try:
-            reply = with_retry(lambda: chat_chain.invoke({"input": question}), label="Gemini")
+            reply = with_retry(lambda: chat_chain.invoke({"input": question}))
         except Exception:
             logger.exception("Chit-chat reply failed")
             raise HTTPException(503, BUSY_MESSAGE)
@@ -387,7 +416,7 @@ def chat(req: ChatRequest):
         result = with_retry(lambda: chain_with_memory.invoke(
             {"input": question},
             config={"configurable": {"session_id": req.session_id}},
-        ), label="Gemini")
+        ))
     except Exception:
         logger.exception("RAG chain failed")
         raise HTTPException(503, BUSY_MESSAGE)
@@ -412,6 +441,13 @@ def chat_stream(req: ChatRequest):
 
     def generate():
         try:
+            if question.lower().startswith("/g "):
+                for piece in stream_with_retry(
+                    lambda: (raw_text(c) for c in general_chain.stream({"input": question[3:]}))
+                ):
+                    yield line({"token": piece})
+                yield line({"done": True, "pages": [], "best_score": None, "chit_chat": True})
+                return
             if is_chitchat(question):
                 for piece in stream_with_retry(
                     lambda: (raw_text(c) for c in chat_chain.stream({"input": question}))
